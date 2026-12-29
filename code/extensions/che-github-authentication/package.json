@@ -79,12 +79,13 @@
   },
   "overrides": {
     "ip-address": "^10.5.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.1",
     "@devfile/api": {
       "form-data@2": "^2.5.6"
     },
     "@kubernetes/client-node": {
-      "form-data": "^4.0.6"
+      "form-data": "^4.0.6",
+      "jsonpath-plus": "^11.3.0"
     },
     "@types/node-fetch": {
       "form-data": "^4.0.6"
@@ -98,34 +99,5 @@
   },
   "extensionDependencies": [
     "eclipse-che.api"
-  ],
-  "jest": {
-    "collectCoverage": true,
-    "collectCoverageFrom": [
-      "src/**/*.ts"
-    ],
-    "coverageDirectory": "./coverage",
-    "transform": {
-      "^.+\\.tsx?$": [
-        "ts-jest",
-        {
-          "tsconfig": "tests/tsconfig.json"
-        }
-      ]
-    },
-    "modulePathIgnorePatterns": [
-      "<rootDir>/dist"
-    ],
-    "testRegex": "(/__tests__/.*|(\\.|/)(test|spec))\\.(jsx?|tsx?)$",
-    "moduleFileExtensions": [
-      "ts",
-      "tsx",
-      "js",
-      "jsx",
-      "json"
-    ],
-    "transformIgnorePatterns": [
-      "node_modules/(?!@kubernetes/client-node)"
-    ]
-  }
+  ]
 }
