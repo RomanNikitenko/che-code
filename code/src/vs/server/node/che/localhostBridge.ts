@@ -59,9 +59,9 @@ const KEY_TTL_MS = 60 * 1000;
 const MIN_TARGET_PORT = 32000;
 
 /**
- * TEMPORARY DIAGNOSTIC LOGGING (pilot E2E): every decision below is logged
- * so the flow can be verified end to end from the `Server` output channel.
- * Reduce to the important lifecycle events once the pilot is confirmed.
+ * Lifecycle logging goes to the `Server` output channel (the remote agent
+ * logger mirrors into it). Never log query strings (they carry the language
+ * server's CSRF token and the one-time key) or cookie values.
  */
 let logService: ILogService | undefined;
 
@@ -149,52 +149,64 @@ function isBridgeEndpointName(name: string): boolean {
 	return name === BRIDGE_ENDPOINT_NAME || name.startsWith(`${BRIDGE_ENDPOINT_NAME}-`);
 }
 
+/**
+ * Collects the bridge endpoints of a flattened devfile (already parsed).
+ * Endpoints with a missing or invalid `targetPort` or
+ * `controller.devfile.io/endpoint-url` attribute are skipped and reported.
+ */
+export function parseDevfileBridges(devfile: unknown): { bridges: CheBridge[]; warnings: string[] } {
+	const warnings: string[] = [];
+	const result: CheBridge[] = [];
+	const components = (devfile as { components?: DevfileComponentLike[] } | undefined)?.components ?? [];
+	for (const component of components) {
+		for (const endpoint of component.container?.endpoints ?? []) {
+			if (typeof endpoint.name !== 'string' || !isBridgeEndpointName(endpoint.name)) {
+				continue;
+			}
+			const targetPort = endpoint.targetPort;
+			const url = endpoint.attributes?.['controller.devfile.io/endpoint-url'];
+			if (typeof targetPort !== 'number' || targetPort < 1 || targetPort > 65535 || typeof url !== 'string' || url.length === 0) {
+				warnings.push(`ignoring bridge endpoint ${String(endpoint.name)}: targetPort or controller.devfile.io/endpoint-url attribute is missing or invalid`);
+				continue;
+			}
+			let origin: string;
+			try {
+				origin = new URL(url).origin;
+			} catch (error) {
+				warnings.push(`ignoring bridge endpoint ${endpoint.name}: controller.devfile.io/endpoint-url is not a valid URL (${String(error)})`);
+				continue;
+			}
+			result.push({
+				endpoint: { name: endpoint.name, targetPort, url },
+				origin,
+				targetPort: undefined,
+				generation: 0,
+				allocatedAt: 0,
+				server: undefined,
+				sockets: new Set(),
+				unusable: false,
+				keys: new Map(),
+				sessions: new Map(),
+			});
+		}
+	}
+	return { bridges: result, warnings };
+}
+
 async function loadBridges(): Promise<CheBridge[]> {
 	const devfilePath = process.env.DEVWORKSPACE_FLATTENED_DEVFILE;
 	if (!devfilePath) {
 		logInfo('DEVWORKSPACE_FLATTENED_DEVFILE is not set; the bridge is disabled');
 		return [];
 	}
-	logInfo(`reading bridge endpoints from ${devfilePath}`);
 	try {
 		const content = await fs.promises.readFile(devfilePath, 'utf8');
-		const devfile = jsYaml.load(content) as { components?: DevfileComponentLike[] } | undefined;
-		const result: CheBridge[] = [];
-		for (const component of devfile?.components ?? []) {
-			for (const endpoint of component.container?.endpoints ?? []) {
-				if (typeof endpoint.name !== 'string' || !isBridgeEndpointName(endpoint.name)) {
-					continue;
-				}
-				const targetPort = endpoint.targetPort;
-				const url = endpoint.attributes?.['controller.devfile.io/endpoint-url'];
-				if (typeof targetPort !== 'number' || targetPort < 1 || targetPort > 65535 || typeof url !== 'string' || url.length === 0) {
-					logWarn(`ignoring bridge endpoint ${String(endpoint.name)}: targetPort or controller.devfile.io/endpoint-url attribute is missing or invalid`);
-					continue;
-				}
-				let origin: string;
-				try {
-					origin = new URL(url).origin;
-				} catch (error) {
-					logWarn(`ignoring bridge endpoint ${endpoint.name}: controller.devfile.io/endpoint-url is not a valid URL (${String(error)})`);
-					continue;
-				}
-				logInfo(`bridge endpoint ${endpoint.name}: port ${targetPort}, origin ${origin}`);
-				result.push({
-					endpoint: { name: endpoint.name, targetPort, url },
-					origin,
-					targetPort: undefined,
-					generation: 0,
-					allocatedAt: 0,
-					server: undefined,
-					sockets: new Set(),
-					unusable: false,
-					keys: new Map(),
-					sessions: new Map(),
-				});
-			}
+		const { bridges: parsed, warnings } = parseDevfileBridges(jsYaml.load(content));
+		for (const warning of warnings) {
+			logWarn(warning);
 		}
-		logInfo(`discovered ${result.length} bridge endpoint(s): ${result.map(bridge => bridge.endpoint.name).join(', ') || 'none'}`);
-		return result;
+		logInfo(`discovered ${parsed.length} bridge endpoint(s): ${parsed.map(bridge => `${bridge.endpoint.name}:${bridge.endpoint.targetPort}`).join(', ') || 'none'}`);
+		return parsed;
 	} catch (error) {
 		logWarn(`failed to read the flattened devfile; the bridge is disabled: ${error}`);
 		return [];
@@ -209,6 +221,27 @@ function getBridges(): Promise<CheBridge[]> {
 		bridgesPromise = loadBridges().then(loaded => (bridges = loaded));
 	}
 	return bridgesPromise;
+}
+
+/** Test hook: drops the cached discovery result and closes live bridge servers. */
+export function resetBridgesForTest(): void {
+	const all = bridges;
+	bridges = undefined;
+	bridgesPromise = undefined;
+	if (all) {
+		for (const bridge of all) {
+			bridge.keys.clear();
+			bridge.sessions.clear();
+			for (const socket of bridge.sockets) {
+				socket.destroy();
+			}
+			bridge.sockets.clear();
+			bridge.server?.closeAllConnections();
+			bridge.server?.close();
+			bridge.server = undefined;
+			bridge.targetPort = undefined;
+		}
+	}
 }
 
 function sweepExpiredKeys(bridge: CheBridge, now: number): void {
@@ -242,7 +275,7 @@ function retargetBridge(bridge: CheBridge, targetPort: number | undefined, now: 
  * together with its port; the newest window must win, otherwise the
  * feature would stall for minutes.
  */
-function allocateBridge(all: CheBridge[], port: number, now: number): CheBridge | undefined {
+export function allocateBridge(all: CheBridge[], port: number, now: number): CheBridge | undefined {
 	const usable = all.filter(bridge => !bridge.unusable);
 	const samePort = usable.find(bridge => bridge.targetPort === port);
 	if (samePort) {
@@ -297,32 +330,28 @@ function ensureBridgeServer(bridge: CheBridge): Promise<void> {
 }
 
 function checkPortListening(port: number): Promise<boolean> {
-	const startedAt = Date.now();
 	return new Promise(resolve => {
 		const probe = net.connect({ port, host: '127.0.0.1' });
 		probe.setTimeout(1000);
 		probe.on('connect', () => {
 			probe.destroy();
-			logInfo(`target 127.0.0.1:${port} is listening (probe took ${Date.now() - startedAt}ms)`);
 			resolve(true);
 		});
 		probe.on('timeout', () => {
 			probe.destroy();
-			logInfo(`target 127.0.0.1:${port} did not answer the probe within 1s`);
 			resolve(false);
 		});
-		probe.on('error', error => {
-			logInfo(`target 127.0.0.1:${port} is not listening (${(error as NodeJS.ErrnoException).code ?? error})`);
+		probe.on('error', () => {
 			resolve(false);
 		});
 	});
 }
 
-function createBridgeKey(bridge: CheBridge, port: number, now: number): string {
+export function createBridgeKey(bridge: CheBridge, port: number, now: number): string {
 	const key = crypto.randomBytes(32).toString('base64url');
 	sweepExpiredKeys(bridge, now);
 	bridge.keys.set(key, { key, targetPort: port, generation: bridge.generation, expiresAt: now + KEY_TTL_MS });
-	logInfo(`issued a one-time key for ${bridge.endpoint.name} -> 127.0.0.1:${port} (TTL ${KEY_TTL_MS / 1000}s, generation ${bridge.generation})`);
+	logInfo(`issued a one-time key for ${bridge.endpoint.name} -> 127.0.0.1:${port}`);
 	return key;
 }
 
@@ -343,7 +372,9 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	const respond = (statusCode: number, body: string) => {
 		res.writeHead(statusCode, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
 		res.end(JSON.stringify({ error: body }));
-		logInfo(`che-tunnel request for port ${parsedUrl.searchParams.get('port') ?? '<none>'} answered ${statusCode}: ${body}`);
+		if (statusCode !== 200) {
+			logWarn(`che-tunnel request for port ${parsedUrl.searchParams.get('port') ?? '<none>'} answered ${statusCode}: ${body}`);
+		}
 	};
 
 	if (firstHeader(req, 'x-che-tunnel') !== '1') {
@@ -385,7 +416,6 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	const key = createBridgeKey(bridge, port, now);
 	// `mode` tells the resolver which authentication fronts the bridge;
 	// oauth-proxy support behind `secure: true` endpoints is not implemented yet
-	logInfo(`che-tunnel: ${bridge.endpoint.name} -> 127.0.0.1:${port} replied { url: ${bridge.endpoint.url}, mode: 'direct' }`);
 	res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
 	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: 'direct' }));
 }
