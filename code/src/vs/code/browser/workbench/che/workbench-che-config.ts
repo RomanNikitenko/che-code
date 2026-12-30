@@ -55,7 +55,12 @@ const defaultWorkbenchConfiguration = {
 	initialColorTheme
 };
 
-export function getCheConfig(): IWorkbenchConstructionOptions {
+/**
+ * @param serverBasePath the base path the workbench server is mounted under
+ * (e.g. `/namespace/workspace/port` in path-routed workspaces); used to build
+ * absolute URLs back to the workbench server
+ */
+export function getCheConfig(serverBasePath?: string): IWorkbenchConstructionOptions {
 	if (Object.keys(workbenchConfiguration).length === 0) {
 		Object.assign(workbenchConfiguration, defaultWorkbenchConfiguration);
 	}
