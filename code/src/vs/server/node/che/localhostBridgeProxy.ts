@@ -13,6 +13,7 @@ import * as cookie from 'cookie';
 import * as crypto from 'crypto';
 import * as http from 'http';
 import * as net from 'net';
+import * as stream from 'stream';
 
 import type { CheBridge, CheBridgeSession } from './localhostBridge.js';
 
@@ -290,9 +291,10 @@ export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMe
 /**
  * Handles a WebSocket upgrade that reached the bridge endpoint. Requires a
  * valid session cookie; the handshake is then forwarded to the target with
- * rewritten headers by piping the raw sockets.
+ * rewritten headers by piping the raw sockets. The socket type matches the
+ * http server's 'upgrade' event (a stream.Duplex in the node typings).
  */
-export function handleBridgeProxyUpgrade(bridge: CheBridge, req: http.IncomingMessage, socket: net.Socket, head: Buffer | undefined): void {
+export function handleBridgeProxyUpgrade(bridge: CheBridge, req: http.IncomingMessage, socket: stream.Duplex, head: Buffer | undefined): void {
 	const reject = (statusCode: number, reason: string) => {
 		console.info(`[LocalhostBridge] ${bridge.endpoint.name} rejected upgrade: ${reason}`);
 		socket.end(`HTTP/1.1 ${statusCode} Forbidden\r\nConnection: close\r\n\r\n`);
