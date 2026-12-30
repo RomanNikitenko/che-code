@@ -1,0 +1,332 @@
+/**********************************************************************
+ * Copyright (c) 2026 Red Hat, Inc.
+ *
+ * This program and the accompanying materials are made
+ * available under the terms of the Eclipse Public License 2.0
+ * which is available at https://www.eclipse.org/legal/epl-2.0/
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ ***********************************************************************/
+/* eslint-disable header/header */
+
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as http from 'http';
+import * as net from 'net';
+import * as jsYaml from 'js-yaml';
+
+import { handleBridgeProxyRequest, handleBridgeProxyUpgrade } from './localhostBridgeProxy.js';
+
+/**
+ * The localhost bridge lets webviews of extensions that run local HTTP
+ * servers inside the workspace container (e.g. GitLab Duo webviews) be
+ * reached from a browser-based workbench.
+ *
+ * Such a webview must be loaded from the root of its own origin: the
+ * server behind it references its assets with absolute paths and connects
+ * its sockets relative to the origin root, so a path-based proxy cannot
+ * serve it. The bridge therefore listens on the port of a dedicated public
+ * devfile endpoint (`duo-bridge`, its own subdomain origin) and forwards
+ * requests and WebSocket upgrades to `127.0.0.1:<port>` of the container.
+ *
+ * The workbench asks the server to point a bridge at a given port through
+ * the control endpoint below (authenticated like the rest of the server
+ * traffic), and receives a one-time key that the first iframe request
+ * exchanges for a session cookie (see localhostBridgeProxy.ts).
+ */
+
+/**
+ * Control endpoint path (after the server base path has been stripped):
+ * `GET /che-tunnel?port=<port>` points a bridge at a local port and
+ * replies `{ url, key, mode }`. Consumed by the browser-side resolver
+ * in workbench-che-config.ts.
+ */
+export const CHE_TUNNEL_PATH = '/che-tunnel';
+
+/**
+ * Endpoints of the flattened devfile with this name (or `<name>-<n>`) are
+ * bridges. They must be public subdomain endpoints (no
+ * `urlRewriteSupported` attribute), declared by the editor definition or
+ * the workspace devfile.
+ */
+const BRIDGE_ENDPOINT_NAME = 'duo-bridge';
+
+/** One-time keys live long enough for the iframe to make its first request. */
+const KEY_TTL_MS = 60 * 1000;
+
+/** Only ephemeral ports can be bridged; matches the resolver-side policy. */
+const MIN_TARGET_PORT = 32000;
+
+export interface CheBridgeEndpoint {
+	readonly name: string;
+	readonly targetPort: number;
+	readonly url: string;
+}
+
+export interface CheBridgeKey {
+	readonly key: string;
+	readonly targetPort: number;
+	readonly generation: number;
+	readonly expiresAt: number;
+}
+
+export interface CheBridgeSession {
+	readonly sessionId: string;
+	readonly generation: number;
+}
+
+export interface CheBridge {
+	readonly endpoint: CheBridgeEndpoint;
+	/** Origin of the endpoint (e.g. `https://<workspace>-duo-bridge.<domain>`), used for the Origin check. */
+	readonly origin: string;
+	/** Local port the bridge currently forwards to, or `undefined` while unallocated. */
+	targetPort: number | undefined;
+	/** Bumped on every (re)allocation; invalidates keys and sessions. */
+	generation: number;
+	/** Allocation timestamp; the oldest allocation is stolen first. */
+	allocatedAt: number;
+	server: http.Server | undefined;
+	/** Live client sockets; destroyed when the bridge is retargeted. */
+	readonly sockets: Set<net.Socket>;
+	unusable: boolean;
+	readonly keys: Map<string, CheBridgeKey>;
+	readonly sessions: Map<string, CheBridgeSession>;
+}
+
+interface DevfileEndpointLike {
+	name?: unknown;
+	targetPort?: unknown;
+	attributes?: Record<string, unknown> | undefined;
+}
+
+interface DevfileComponentLike {
+	container?: { endpoints?: DevfileEndpointLike[] } | undefined;
+}
+
+let bridges: CheBridge[] | undefined;
+let bridgesPromise: Promise<CheBridge[]> | undefined;
+
+function isBridgeEndpointName(name: string): boolean {
+	return name === BRIDGE_ENDPOINT_NAME || name.startsWith(`${BRIDGE_ENDPOINT_NAME}-`);
+}
+
+async function loadBridges(): Promise<CheBridge[]> {
+	const devfilePath = process.env.DEVWORKSPACE_FLATTENED_DEVFILE;
+	if (!devfilePath) {
+		console.info('[LocalhostBridge] DEVWORKSPACE_FLATTENED_DEVFILE is not set; the bridge is disabled');
+		return [];
+	}
+	try {
+		const content = await fs.promises.readFile(devfilePath, 'utf8');
+		const devfile = jsYaml.load(content) as { components?: DevfileComponentLike[] } | undefined;
+		const result: CheBridge[] = [];
+		for (const component of devfile?.components ?? []) {
+			for (const endpoint of component.container?.endpoints ?? []) {
+				if (typeof endpoint.name !== 'string' || !isBridgeEndpointName(endpoint.name)) {
+					continue;
+				}
+				const targetPort = endpoint.targetPort;
+				const url = endpoint.attributes?.['controller.devfile.io/endpoint-url'];
+				if (typeof targetPort !== 'number' || targetPort < 1 || targetPort > 65535 || typeof url !== 'string' || url.length === 0) {
+					console.warn(`[LocalhostBridge] ignoring bridge endpoint ${String(endpoint.name)}: targetPort or controller.devfile.io/endpoint-url attribute is missing or invalid`);
+					continue;
+				}
+				let origin: string;
+				try {
+					origin = new URL(url).origin;
+				} catch (error) {
+					console.warn(`[LocalhostBridge] ignoring bridge endpoint ${endpoint.name}: controller.devfile.io/endpoint-url is not a valid URL (${String(error)})`);
+					continue;
+				}
+				result.push({
+					endpoint: { name: endpoint.name, targetPort, url },
+					origin,
+					targetPort: undefined,
+					generation: 0,
+					allocatedAt: 0,
+					server: undefined,
+					sockets: new Set(),
+					unusable: false,
+					keys: new Map(),
+					sessions: new Map(),
+				});
+			}
+		}
+		console.info(`[LocalhostBridge] discovered bridge endpoints: ${result.map(bridge => `${bridge.endpoint.name} (port ${bridge.endpoint.targetPort})`).join(', ') || 'none'}`);
+		return result;
+	} catch (error) {
+		console.warn(`[LocalhostBridge] failed to read the flattened devfile; the bridge is disabled: ${error}`);
+		return [];
+	}
+}
+
+function getBridges(): Promise<CheBridge[]> {
+	if (bridges) {
+		return Promise.resolve(bridges);
+	}
+	if (!bridgesPromise) {
+		bridgesPromise = loadBridges().then(loaded => (bridges = loaded));
+	}
+	return bridgesPromise;
+}
+
+function sweepExpiredKeys(bridge: CheBridge, now: number): void {
+	for (const [key, entry] of bridge.keys) {
+		if (entry.expiresAt <= now) {
+			bridge.keys.delete(key);
+		}
+	}
+}
+
+/**
+ * (Re)points a bridge at a local port (or frees it with `undefined`),
+ * invalidating all previous keys, sessions and live sockets.
+ */
+function retargetBridge(bridge: CheBridge, targetPort: number | undefined, now: number): void {
+	bridge.generation++;
+	bridge.targetPort = targetPort;
+	bridge.allocatedAt = now;
+	bridge.keys.clear();
+	bridge.sessions.clear();
+	for (const socket of bridge.sockets) {
+		socket.destroy();
+	}
+	bridge.sockets.clear();
+}
+
+/**
+ * Picks a bridge for a port: the one already pointing at it, a free one,
+ * or - when all are busy - the oldest allocation. After a browser reload
+ * the previous extension host keeps its language server alive for a while
+ * together with its port; the newest window must win, otherwise the
+ * feature would stall for minutes.
+ */
+function allocateBridge(all: CheBridge[], port: number, now: number): CheBridge | undefined {
+	const usable = all.filter(bridge => !bridge.unusable);
+	const samePort = usable.find(bridge => bridge.targetPort === port);
+	if (samePort) {
+		sweepExpiredKeys(samePort, now);
+		return samePort;
+	}
+	const free = usable.find(bridge => bridge.targetPort === undefined);
+	const victim = free ?? [...usable].sort((a, b) => a.allocatedAt - b.allocatedAt)[0];
+	if (!victim) {
+		return undefined;
+	}
+	retargetBridge(victim, port, now);
+	return victim;
+}
+
+function ensureBridgeServer(bridge: CheBridge): Promise<void> {
+	if (bridge.server) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve, reject) => {
+		const server = http.createServer((req, res) => handleBridgeProxyRequest(bridge, req, res));
+		server.on('upgrade', (req, socket, head) => handleBridgeProxyUpgrade(bridge, req, socket, head));
+		server.on('connection', socket => {
+			bridge.sockets.add(socket);
+			socket.on('close', () => bridge.sockets.delete(socket));
+		});
+		let settled = false;
+		server.on('error', error => {
+			if (!settled) {
+				bridge.unusable = true;
+				reject(error);
+				return;
+			}
+			console.warn(`[LocalhostBridge] bridge ${bridge.endpoint.name} server error: ${error}`);
+		});
+		server.listen(bridge.endpoint.targetPort, '0.0.0.0', () => {
+			settled = true;
+			bridge.server = server;
+			console.info(`[LocalhostBridge] bridge ${bridge.endpoint.name} listening on 0.0.0.0:${bridge.endpoint.targetPort}`);
+			resolve();
+		});
+	});
+}
+
+function checkPortListening(port: number): Promise<boolean> {
+	return new Promise(resolve => {
+		const probe = net.connect({ port, host: '127.0.0.1' });
+		probe.setTimeout(1000);
+		probe.on('connect', () => {
+			probe.destroy();
+			resolve(true);
+		});
+		probe.on('timeout', () => {
+			probe.destroy();
+			resolve(false);
+		});
+		probe.on('error', () => resolve(false));
+	});
+}
+
+function createBridgeKey(bridge: CheBridge, port: number, now: number): string {
+	const key = crypto.randomBytes(32).toString('base64url');
+	sweepExpiredKeys(bridge, now);
+	bridge.keys.set(key, { key, targetPort: port, generation: bridge.generation, expiresAt: now + KEY_TTL_MS });
+	return key;
+}
+
+function firstHeader(req: http.IncomingMessage, name: string): string | undefined {
+	const value = req.headers[name];
+	return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Handles `GET /che-tunnel?port=<port>` (see CHE_TUNNEL_PATH). Guarded by a
+ * custom header (a cross-origin request carrying it would need a preflight,
+ * which the server rejects) and the `Sec-Fetch-Site` header when present;
+ * the caller is authenticated by the connection token like any other
+ * request that reaches the web client server.
+ */
+export async function handleCheTunnelRequest(req: http.IncomingMessage, res: http.ServerResponse, parsedUrl: URL): Promise<void> {
+	const respond = (statusCode: number, body: string) => {
+		res.writeHead(statusCode, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+		res.end(JSON.stringify({ error: body }));
+	};
+
+	if (firstHeader(req, 'x-che-tunnel') !== '1') {
+		return respond(403, 'missing X-Che-Tunnel header');
+	}
+	const secFetchSite = firstHeader(req, 'sec-fetch-site');
+	if (secFetchSite !== undefined && secFetchSite !== 'same-origin') {
+		return respond(403, 'cross-origin requests are rejected');
+	}
+	const portParam = parsedUrl.searchParams.get('port');
+	const port = portParam !== null && /^\d+$/.test(portParam) ? parseInt(portParam, 10) : NaN;
+	if (!(port >= MIN_TARGET_PORT && port <= 65535)) {
+		return respond(400, `port must be an integer between ${MIN_TARGET_PORT} and 65535`);
+	}
+
+	const allBridges = await getBridges();
+	if (allBridges.length === 0) {
+		return respond(404, 'the localhost bridge is not available in this workspace');
+	}
+
+	if (!await checkPortListening(port)) {
+		return respond(409, `nothing is listening on port ${port}`);
+	}
+
+	const now = Date.now();
+	const bridge = allocateBridge(allBridges, port, now);
+	if (!bridge) {
+		return respond(503, 'no bridge endpoint is available');
+	}
+	if (!bridge.server) {
+		try {
+			await ensureBridgeServer(bridge);
+		} catch (error) {
+			console.warn(`[LocalhostBridge] failed to start bridge ${bridge.endpoint.name}: ${error}`);
+			return respond(503, `failed to start the bridge on port ${bridge.endpoint.targetPort}`);
+		}
+	}
+
+	const key = createBridgeKey(bridge, port, now);
+	console.info(`[LocalhostBridge] ${bridge.endpoint.name} -> 127.0.0.1:${port}`);
+	// `mode` tells the resolver which authentication fronts the bridge;
+	// oauth-proxy support behind `secure: true` endpoints is not implemented yet
+	res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: 'direct' }));
+}

@@ -6,6 +6,7 @@
 import { createReadStream, promises } from 'fs';
 import * as http from 'http';
 import { getCheInitialKeybindings, getCheRedirectLocation, normalizeForwardedPrefix, tryServeCompressedFile } from './che/webClientServer.js';
+import { CHE_TUNNEL_PATH, handleCheTunnelRequest } from './che/localhostBridge.js';
 import * as cookie from 'cookie';
 import * as crypto from 'crypto';
 import { isEqualOrParent } from '../../base/common/extpath.js';
@@ -207,6 +208,10 @@ export class WebClientServer {
 			if (pathname.startsWith(WEB_EXTENSION_PATH) && pathname.charCodeAt(WEB_EXTENSION_PATH.length) === CharCode.Slash) {
 				// extension resource support
 				return this._handleWebExtensionResource(req, res, pathname.substring(WEB_EXTENSION_PATH.length));
+			}
+			if (pathname === CHE_TUNNEL_PATH) {
+				// localhost bridge control endpoint (Che): points a bridge at a local port
+				return handleCheTunnelRequest(req, res, parsedUrl);
 			}
 
 			return serveError(req, res, 404, 'Not found.');
