@@ -25,6 +25,6 @@
     },
     {
         "from": "\t\t\tif (pathname.startsWith(WEB_EXTENSION_PATH) && pathname.charCodeAt(WEB_EXTENSION_PATH.length) === CharCode.Slash) {\n\t\t\t\t// extension resource support\n\t\t\t\treturn this._handleWebExtensionResource(req, res, pathname.substring(WEB_EXTENSION_PATH.length));\n\t\t\t}\n\n\t\t\treturn serveError(req, res, 404, 'Not found.');",
-        "by": "\t\t\tif (pathname.startsWith(WEB_EXTENSION_PATH) && pathname.charCodeAt(WEB_EXTENSION_PATH.length) === CharCode.Slash) {\n\t\t\t\t// extension resource support\n\t\t\t\treturn this._handleWebExtensionResource(req, res, pathname.substring(WEB_EXTENSION_PATH.length));\n\t\t\t}\n\t\t\tif (pathname === CHE_TUNNEL_PATH) {\n\t\t\t\t// localhost bridge control endpoint (Che): points a bridge at a local port\n\t\t\t\treturn handleCheTunnelRequest(req, res, parsedUrl);\n\t\t\t}\n\n\t\t\treturn serveError(req, res, 404, 'Not found.');"
+        "by": "\t\t\tif (pathname.startsWith(WEB_EXTENSION_PATH) && pathname.charCodeAt(WEB_EXTENSION_PATH.length) === CharCode.Slash) {\n\t\t\t\t// extension resource support\n\t\t\t\treturn this._handleWebExtensionResource(req, res, pathname.substring(WEB_EXTENSION_PATH.length));\n\t\t\t}\n\t\t\tif (pathname === CHE_TUNNEL_PATH) {\n\t\t\t\t// localhost bridge control endpoint (Che): points a bridge at a local port\n\t\t\t\treturn handleCheTunnelRequest(req, res, parsedUrl, this._logService);\n\t\t\t}\n\n\t\t\treturn serveError(req, res, 404, 'Not found.');"
     }
 ]

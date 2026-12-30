@@ -211,7 +211,7 @@ export class WebClientServer {
 			}
 			if (pathname === CHE_TUNNEL_PATH) {
 				// localhost bridge control endpoint (Che): points a bridge at a local port
-				return handleCheTunnelRequest(req, res, parsedUrl);
+				return handleCheTunnelRequest(req, res, parsedUrl, this._logService);
 			}
 
 			return serveError(req, res, 404, 'Not found.');

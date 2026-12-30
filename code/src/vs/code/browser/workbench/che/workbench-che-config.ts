@@ -68,6 +68,15 @@ const TUNNELED_PATH_PREFIX = '/webview/';
 let bridgeUnavailable = false;
 
 /**
+ * TEMPORARY DIAGNOSTIC LOGGING (pilot E2E): this code runs in the workbench
+ * bootstrap, before logging services exist, so the browser console is the
+ * only output surface. Remove when the pilot is confirmed.
+ */
+function bridgeLog(message: string): void {
+	console.info(`[LocalhostBridge] ${message}`);
+}
+
+/**
  * Resolves loopback webview URIs (e.g. of GitLab Duo) to the public bridge
  * endpoint of the workspace: the browser cannot reach `127.0.0.1` of the
  * container, and the webview behind such a URI requires its server at the
@@ -82,48 +91,58 @@ function createResolveExternalUri(serverBasePath: string | undefined): IExternal
 			// localhost (development setup) - return it unmodified
 			return uri;
 		}
-		if (localhostMatch.port < MIN_TUNNELED_PORT || !uri.path.startsWith(TUNNELED_PATH_PREFIX)) {
+		if (localhostMatch.port < MIN_TUNNELED_PORT) {
+			bridgeLog(`port ${localhostMatch.port} is below ${MIN_TUNNELED_PORT}, leaving the URI unchanged`);
+			return uri;
+		}
+		if (!uri.path.startsWith(TUNNELED_PATH_PREFIX)) {
+			bridgeLog(`path ${uri.path} does not start with ${TUNNELED_PATH_PREFIX}, leaving the URI unchanged`);
 			return uri;
 		}
 		if (bridgeUnavailable) {
+			bridgeLog('the bridge is known to be unavailable in this workspace, leaving the URI unchanged');
 			return uri;
 		}
 
 		const base = (serverBasePath ?? '').replace(/\/+$/, '');
 		let response: Response;
 		try {
+			bridgeLog(`asking the server to point a bridge at port ${localhostMatch.port}`);
 			response = await fetch(new URL(`${base}/che-tunnel?port=${localhostMatch.port}`, mainWindow.location.href).toString(), {
 				headers: { 'X-Che-Tunnel': '1' },
 				credentials: 'same-origin',
 				cache: 'no-store',
 			});
 		} catch (error) {
-			console.warn(`[LocalhostBridge] failed to reach the bridge control endpoint: ${error}`);
+			bridgeLog(`failed to reach the bridge control endpoint: ${error}`);
 			return uri;
 		}
 		if (response.status === 404) {
 			// no bridge endpoint in this workspace; remember for the session
 			bridgeUnavailable = true;
+			bridgeLog('the workspace has no bridge endpoint; not asking again in this session');
 			return uri;
 		}
 		if (!response.ok) {
-			console.warn(`[LocalhostBridge] bridge control endpoint replied ${response.status}`);
+			bridgeLog(`bridge control endpoint replied ${response.status}`);
 			return uri;
 		}
 		let result: { url?: string; key?: string } | undefined;
 		try {
 			result = await response.json() as { url?: string; key?: string } | undefined;
 		} catch {
+			bridgeLog('bridge control endpoint replied with a malformed body');
 			return uri;
 		}
 		if (!result?.url || !result?.key) {
+			bridgeLog('bridge control endpoint reply is missing url or key');
 			return uri;
 		}
 
 		const bridgeUri = URI.parse(result.url.endsWith('/') ? result.url.substring(0, result.url.length - 1) : result.url);
 		const bridgePath = bridgeUri.path !== '/' ? bridgeUri.path.replace(/\/+$/, '') : '';
 		// keep query out of the log: it carries the language server's CSRF token
-		console.info(`[LocalhostBridge] port ${localhostMatch.port} -> ${bridgeUri.authority}`);
+		bridgeLog(`port ${localhostMatch.port} -> ${bridgeUri.authority}${bridgePath}${uri.path}`);
 		return bridgeUri.with({
 			path: bridgePath + uri.path,
 			query: uri.query ? `${uri.query}&che_k=${result.key}` : `che_k=${result.key}`,

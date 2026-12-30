@@ -16,6 +16,7 @@ import * as net from 'net';
 import * as stream from 'stream';
 
 import type { CheBridge, CheBridgeSession } from './localhostBridge.js';
+import type { ILogService } from '../../../platform/log/common/log.js';
 
 /**
  * Request and WebSocket handling for one localhost bridge (see
@@ -31,6 +32,43 @@ const SESSION_COOKIE_NAME = '__Host-che-slot';
 
 /** Paths the bridge may forward; everything else is a 404. */
 const ALLOWED_PATH_PREFIXES = ['/webview/', '/socket.io/'];
+
+/**
+ * TEMPORARY DIAGNOSTIC LOGGING (pilot E2E): every decision below is logged
+ * so the flow can be verified end to end from the `Server` output channel.
+ * Reduce to the important lifecycle events once the pilot is confirmed.
+ * Never log query strings (they carry the language server's CSRF token and
+ * the one-time key) or cookie values.
+ */
+let logService: ILogService | undefined;
+
+export function setBridgeProxyLogService(service: ILogService): void {
+	logService = service;
+}
+
+function logInfo(message: string): void {
+	if (logService) {
+		logService.info(`[LocalhostBridge] ${message}`);
+	} else {
+		console.info(`[LocalhostBridge] ${message}`);
+	}
+}
+
+function logWarn(message: string): void {
+	if (logService) {
+		logService.warn(`[LocalhostBridge] ${message}`);
+	} else {
+		console.warn(`[LocalhostBridge] ${message}`);
+	}
+}
+
+function logError(message: string): void {
+	if (logService) {
+		logService.error(`[LocalhostBridge] ${message}`);
+	} else {
+		console.error(`[LocalhostBridge] ${message}`);
+	}
+}
 
 function getBridgeSession(bridge: CheBridge, req: http.IncomingMessage): CheBridgeSession | undefined {
 	const cookieHeader = req.headers.cookie;
@@ -52,6 +90,7 @@ function getBridgeSession(bridge: CheBridge, req: http.IncomingMessage): CheBrid
 function createBridgeSession(bridge: CheBridge): string {
 	const sessionId = crypto.randomBytes(32).toString('base64url');
 	bridge.sessions.set(sessionId, { sessionId, generation: bridge.generation });
+	logInfo(`${bridge.endpoint.name}: one-time key redeemed, session started (generation ${bridge.generation})`);
 	return sessionId;
 }
 
@@ -75,7 +114,7 @@ function takeBridgeKey(bridge: CheBridge, key: string, now: number): boolean {
  * in localhostBridge.ts (kept local to avoid a module cycle between the two).
  */
 function releaseBridgeTarget(bridge: CheBridge): void {
-	console.info(`[LocalhostBridge] releasing ${bridge.endpoint.name}: target ${bridge.targetPort ?? 'none'} is unreachable`);
+	logInfo(`releasing ${bridge.endpoint.name}: target ${bridge.targetPort ?? 'none'} is unreachable`);
 	bridge.generation++;
 	bridge.targetPort = undefined;
 	bridge.keys.clear();
@@ -209,23 +248,25 @@ function parseRequest(bridge: CheBridge, req: http.IncomingMessage): URL | undef
  * that cookie.
  */
 export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMessage, res: http.ServerResponse): void {
-	const reject = (statusCode: number) => {
+	const reject = (statusCode: number, reason: string) => {
+		logInfo(`${bridge.endpoint.name}: ${req.method} rejected ${statusCode} (${reason})`);
 		res.writeHead(statusCode, { 'Content-Type': 'text/plain' });
 		res.end();
 	};
 	const parsedUrl = parseRequest(bridge, req);
 	if (!parsedUrl) {
-		return reject(400);
+		return reject(400, `not an origin-form request: ${req.url ?? '<none>'}`);
 	}
 	const pathname = parsedUrl.pathname || '/';
 	if (isUnsafePath(pathname)) {
-		return reject(403);
+		return reject(403, `unsafe path ${pathname}`);
 	}
 
 	const cheK = parsedUrl.searchParams.get('che_k');
 	if (cheK !== null) {
 		if (takeBridgeKey(bridge, cheK, Date.now())) {
 			const sessionId = createBridgeSession(bridge);
+			logInfo(`${bridge.endpoint.name}: ${req.method} ${pathname} redeemed the key, redirecting to the same path without it and setting the session cookie`);
 			res.writeHead(302, {
 				'Location': `${pathname}${stripSearchParam(parsedUrl.search, 'che_k')}`,
 				'Set-Cookie': `${SESSION_COOKIE_NAME}=${sessionId}; Secure; HttpOnly; Path=/; SameSite=None; Partitioned`,
@@ -235,31 +276,31 @@ export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMe
 		}
 		if (getBridgeSession(bridge, req)) {
 			// the iframe was reloaded with the same (already spent) key in its URL
+			logInfo(`${bridge.endpoint.name}: ${req.method} ${pathname} carried a spent key with a valid session, redirecting to the clean path`);
 			res.writeHead(302, {
 				'Location': `${pathname}${stripSearchParam(parsedUrl.search, 'che_k')}`,
 				'Cache-Control': 'no-store',
 			});
 			return void res.end();
 		}
-		return reject(403);
+		return reject(403, `invalid one-time key and no session cookie for ${pathname}`);
 	}
 
 	if (!getBridgeSession(bridge, req)) {
-		return reject(403);
+		return reject(403, `no session cookie for ${pathname}`);
 	}
 	if (!hasAllowedOrigin(bridge, req)) {
-		return reject(403);
+		return reject(403, `foreign origin for ${pathname}`);
 	}
 	if (!isAllowedPath(pathname)) {
-		console.info(`[LocalhostBridge] ${bridge.endpoint.name} rejected path ${pathname}`);
-		return reject(404);
+		return reject(404, `path ${pathname} is not allowed`);
 	}
 	const port = bridge.targetPort;
 	if (port === undefined) {
-		return reject(503);
+		return reject(503, 'bridge is unallocated');
 	}
 
-	console.info(`[LocalhostBridge] ${bridge.endpoint.name} HTTP ${req.method} ${pathname} -> 127.0.0.1:${port}`);
+	logInfo(`${bridge.endpoint.name}: ${req.method} ${pathname} -> 127.0.0.1:${port}`);
 	const proxyReq = http.request(
 		{
 			host: '127.0.0.1',
@@ -269,12 +310,13 @@ export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMe
 			headers: buildForwardHeaders(bridge, req, false),
 		},
 		proxyRes => {
+			logInfo(`${bridge.endpoint.name}: ${req.method} ${pathname} <- ${proxyRes.statusCode ?? 502} from 127.0.0.1:${port}`);
 			res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
 			proxyRes.pipe(res);
 		}
 	);
 	proxyReq.on('error', error => {
-		console.error(`[LocalhostBridge] failed to forward to 127.0.0.1:${port}: ${error}`);
+		logError(`${bridge.endpoint.name}: failed to forward ${req.method} ${pathname} to 127.0.0.1:${port}: ${error}`);
 		if (!res.headersSent) {
 			res.writeHead(502, { 'Content-Type': 'text/plain' });
 		}
@@ -296,25 +338,25 @@ export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMe
  */
 export function handleBridgeProxyUpgrade(bridge: CheBridge, req: http.IncomingMessage, socket: stream.Duplex, head: Buffer | undefined): void {
 	const reject = (statusCode: number, reason: string) => {
-		console.info(`[LocalhostBridge] ${bridge.endpoint.name} rejected upgrade: ${reason}`);
+		logInfo(`${bridge.endpoint.name}: WebSocket upgrade rejected ${statusCode} (${reason})`);
 		socket.end(`HTTP/1.1 ${statusCode} Forbidden\r\nConnection: close\r\n\r\n`);
 	};
 	const parsedUrl = parseRequest(bridge, req);
 	if (!parsedUrl) {
-		return reject(400, 'not an origin-form request');
+		return reject(400, `not an origin-form request: ${req.url ?? '<none>'}`);
 	}
 	const pathname = parsedUrl.pathname || '/';
 	if (isUnsafePath(pathname)) {
-		return reject(403, 'unsafe path');
+		return reject(403, `unsafe path ${pathname}`);
 	}
 	if (parsedUrl.searchParams.has('che_k')) {
-		return reject(403, 'unexpected key in an upgrade request');
+		return reject(403, `unexpected key in an upgrade request for ${pathname}`);
 	}
 	if (!getBridgeSession(bridge, req)) {
-		return reject(403, 'no session cookie');
+		return reject(403, `no session cookie for ${pathname}`);
 	}
 	if (!hasAllowedOrigin(bridge, req)) {
-		return reject(403, 'foreign origin');
+		return reject(403, `foreign origin for ${pathname}`);
 	}
 	if (!isAllowedPath(pathname)) {
 		return reject(404, `path ${pathname} is not allowed`);
@@ -325,7 +367,7 @@ export function handleBridgeProxyUpgrade(bridge: CheBridge, req: http.IncomingMe
 	}
 
 	const headers = buildForwardHeaders(bridge, req, true);
-	console.info(`[LocalhostBridge] ${bridge.endpoint.name} WebSocket ${pathname} -> 127.0.0.1:${port}`);
+	logInfo(`${bridge.endpoint.name}: WebSocket ${pathname} -> 127.0.0.1:${port}`);
 	const target = net.connect(port, '127.0.0.1', () => {
 		// rawHeaders preserves the header casing of the WebSocket handshake
 		let request = `${req.method} ${pathname + parsedUrl.search} HTTP/${req.httpVersion}\r\n`;
@@ -346,14 +388,18 @@ export function handleBridgeProxyUpgrade(bridge: CheBridge, req: http.IncomingMe
 		}
 		socket.pipe(target);
 		target.pipe(socket);
+		logInfo(`${bridge.endpoint.name}: WebSocket ${pathname} handshake forwarded to 127.0.0.1:${port}, sockets piped`);
 	});
 	target.on('error', error => {
-		console.error(`[LocalhostBridge] failed to proxy WebSocket to 127.0.0.1:${port}: ${error}`);
+		logError(`${bridge.endpoint.name}: failed to proxy WebSocket ${pathname} to 127.0.0.1:${port}: ${error}`);
 		socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n', () => {
 			if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') {
 				releaseBridgeTarget(bridge);
 			}
 		});
 	});
-	socket.on('error', () => target.destroy());
+	socket.on('error', error => {
+		logWarn(`${bridge.endpoint.name}: bridge side of the WebSocket ${pathname} failed: ${error}`);
+		target.destroy();
+	});
 }
