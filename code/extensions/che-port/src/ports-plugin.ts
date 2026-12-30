@@ -40,6 +40,7 @@ export class PortsPlugin {
 	public static readonly LISTEN_ALL_IPV4 = '0.0.0.0';
 	public static readonly LISTEN_ALL_IPV6 = '::';
 	public static readonly SERVER_REDIRECT_PATTERN = 'code-redirect-';
+	public static readonly BRIDGE_ENDPOINT_NAME = 'duo-bridge';
 	public static readonly PORT_EXCLUDE_ENV_VAR_PREFIX: string = 'PORT_PLUGIN_EXCLUDE_';
 
 	private devfileHandler: DevfileHandler;
@@ -182,6 +183,16 @@ export class PortsPlugin {
 			if (matchingEndpoint.exposure === EndpointExposure.FROM_DEVFILE_NONE) {
 				this.outputChannel.appendLine(
 					`Endpoint ${matchingEndpoint.name} on port ${matchingEndpoint.targetPort} is defined as exposure: none. Do not prompt to open it.`
+				);
+				return;
+			}
+			// localhost bridge endpoints are consumed internally by the workbench
+			// (the server forwards localhost ports of the container through them,
+			// see code/src/vs/server/node/che/localhostBridge.ts) and are not
+			// meant to be opened directly
+			if (matchingEndpoint.name === PortsPlugin.BRIDGE_ENDPOINT_NAME || matchingEndpoint.name.startsWith(`${PortsPlugin.BRIDGE_ENDPOINT_NAME}-`)) {
+				this.outputChannel.appendLine(
+					`Endpoint ${matchingEndpoint.name} on port ${matchingEndpoint.targetPort} is a localhost bridge endpoint. Do not prompt to open it.`
 				);
 				return;
 			}

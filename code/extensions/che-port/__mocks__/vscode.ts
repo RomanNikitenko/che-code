@@ -76,5 +76,8 @@ vscode.commands = {
 };
 vscode.window = {
 	createTreeView: jest.fn(),
+	createOutputChannel: jest.fn(() => ({ appendLine: jest.fn() })),
+	showInformationMessage: jest.fn(),
+	showErrorMessage: jest.fn(),
 };
 module.exports = vscode;
