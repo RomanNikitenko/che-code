@@ -11,7 +11,9 @@
 /* eslint-disable header/header */
 
 import { mainWindow } from '../../../../base/browser/window.js';
+import { Action } from '../../../../base/common/actions.js';
 import { URI } from '../../../../base/common/uri.js';
+import { ProgressLocation } from '../../../../platform/progress/common/progress.js';
 import { ColorScheme } from '../../../../platform/theme/common/theme.js';
 import { IExternalUriResolver, IInitialColorTheme, IWindowIndicator, IWorkbenchConstructionOptions } from '../../../../workbench/browser/web.api.js';
 import { env as embedderEnv, window as embedderWindow } from '../../../../workbench/browser/web.factory.js';
@@ -237,23 +239,42 @@ async function runBridgeAuthorization(base: string, port: number, since: number,
 		return { authorized: true, ranSignInFlow: false };
 	}
 	// the sign-in happens in a top-level tab: the OAuth server forbids framing
-	const choice = await embedderWindow.showInformationMessage('Signing in to the workspace platform is required to open this webview.', 'Sign in');
-	if (choice !== 'Sign in') {
-		return { authorized: false, ranSignInFlow: true };
-	}
-	await embedderEnv.openUri(URI.parse(`${origin}/.che-bridge/authorized`));
-	// Never poll the bridge while the sign-in is in flight: an unauthenticated
-	// request makes the oauth-proxy restart its authorize flow, and the fresh
-	// CSRF cookie it sets breaks the sign-in in the other tab ("csrf failed").
-	// The workbench server reports completion instead.
-	const deadline = Date.now() + AUTHORIZED_POLL_TIMEOUT_MS;
-	while (Date.now() < deadline) {
-		if (await requestBridgeAuthorizationStatus(base, port, since)) {
-			return { authorized: true, ranSignInFlow: true };
+	let deadline = Date.now() + AUTHORIZED_POLL_TIMEOUT_MS;
+	const signIn = new Action('che.localhostBridge.signIn', 'Sign in', undefined, true, async () => {
+		signIn.enabled = false; // one tab is enough; re-enabled below if it failed to open
+		// the consent can take minutes on its own: restart the timeout
+		deadline = Date.now() + AUTHORIZED_POLL_TIMEOUT_MS;
+		bridgeLog('opening the platform sign-in tab');
+		try {
+			if (!await embedderEnv.openUri(URI.parse(`${origin}/.che-bridge/authorized`))) {
+				signIn.enabled = true;
+			}
+		} catch {
+			signIn.enabled = true;
 		}
-		await delay(AUTHORIZED_POLL_INTERVAL_MS);
-	}
-	return { authorized: false, ranSignInFlow: true };
+	});
+	// a notification with active progress never auto-hides, so the prompt stays
+	// on screen for the whole flow and cannot be missed the way a toast can
+	return await embedderWindow.withProgress({
+		location: ProgressLocation.Notification,
+		title: 'Signing in to the workspace platform is required to open this webview',
+		primaryActions: [signIn],
+	}, async progress => {
+		bridgeLog('platform sign-in required; showing a persistent prompt');
+		// Never poll the bridge while the sign-in is in flight: an unauthenticated
+		// request makes the oauth-proxy restart its authorize flow, and the fresh
+		// CSRF cookie it sets breaks the sign-in in the other tab ("csrf failed").
+		// The workbench server reports completion instead.
+		while (Date.now() < deadline) {
+			if (await requestBridgeAuthorizationStatus(base, port, since)) {
+				bridgeLog('platform sign-in completed');
+				return { authorized: true, ranSignInFlow: true };
+			}
+			progress.report({ message: signIn.enabled ? 'Click "Sign in" to continue.' : 'Waiting for the sign-in to complete...' });
+			await delay(AUTHORIZED_POLL_INTERVAL_MS);
+		}
+		return { authorized: false, ranSignInFlow: true };
+	});
 }
 
 /**
