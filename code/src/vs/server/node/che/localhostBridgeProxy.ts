@@ -240,6 +240,36 @@ function parseRequest(bridge: CheBridge, req: http.IncomingMessage): URL | undef
 }
 
 /**
+ * Serves the bridge's own service paths. They need no session cookie: the
+ * browser-side resolver uses them to find out whether the oauth-proxy in
+ * front of the bridge already has a signed-in platform session, and to give
+ * the user a landing page after signing in. `/.che-bridge/status` carries
+ * CORS headers for the workbench origin only, so that no other site can
+ * probe the bridge with the user's credentials.
+ */
+function handleBridgeServicePath(bridge: CheBridge, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
+	if (pathname === '/.che-bridge/status') {
+		const headers: http.OutgoingHttpHeaders = { 'Cache-Control': 'no-store' };
+		const origin = req.headers.origin;
+		const originValue = Array.isArray(origin) ? origin[0] : origin;
+		if (bridge.workbenchOrigin !== undefined && originValue === bridge.workbenchOrigin) {
+			headers['Access-Control-Allow-Origin'] = bridge.workbenchOrigin;
+			headers['Access-Control-Allow-Credentials'] = 'true';
+			headers['Vary'] = 'Origin';
+		}
+		res.writeHead(204, headers);
+		return void res.end();
+	}
+	if (pathname === '/.che-bridge/authorized') {
+		res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+		res.end('<!doctype html><html><head><meta charset="utf-8"><title>Signed in</title></head><body style="font-family: system-ui; display: grid; place-items: center; height: 100vh; margin: 0;"><p>Signed in. You can close this tab.</p></body></html>');
+		return;
+	}
+	res.writeHead(404, { 'Content-Type': 'text/plain' });
+	return void res.end();
+}
+
+/**
  * Handles a request that reached the bridge endpoint. The first request
  * (carrying the one-time key) is answered with a redirect that drops the
  * key from the URL and sets the session cookie; everything else must carry
@@ -256,6 +286,9 @@ export function handleBridgeProxyRequest(bridge: CheBridge, req: http.IncomingMe
 		return reject(400, `not an origin-form request: ${req.url ?? '<none>'}`);
 	}
 	const pathname = parsedUrl.pathname || '/';
+	if (pathname.startsWith('/.che-bridge/')) {
+		return handleBridgeServicePath(bridge, req, res, pathname);
+	}
 	if (isUnsafePath(pathname)) {
 		return reject(403, `unsafe path ${pathname}`);
 	}

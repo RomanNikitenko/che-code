@@ -58,6 +58,9 @@ const KEY_TTL_MS = 60 * 1000;
 /** Only ephemeral ports can be bridged; matches the resolver-side policy. */
 const MIN_TARGET_PORT = 32000;
 
+/** Default port of the oauth-proxy sidecar (endpoint attribute `oauthProxyPort`). */
+const DEFAULT_OAUTH_PROXY_PORT = 4180;
+
 /**
  * Lifecycle logging goes to the `Server` output channel (the remote agent
  * logger mirrors into it). Never log query strings (they carry the language
@@ -118,6 +121,12 @@ export interface CheBridge {
 	readonly endpoint: CheBridgeEndpoint;
 	/** Origin of the endpoint (e.g. `https://<workspace>-duo-bridge.<domain>`), used for the Origin check. */
 	readonly origin: string;
+	/** The endpoint is `secure: true`: an oauth-proxy sidecar must front the bridge (che-operator #2274). */
+	readonly secure: boolean;
+	/** Health-check port of the oauth-proxy sidecar; the bridge refuses to serve without it. */
+	readonly oauthProxyPort: number;
+	/** Origin of the workbench (the `che-code` endpoint); the authorization status sends CORS headers only for it. */
+	workbenchOrigin: string | undefined;
 	/** Local port the bridge currently forwards to, or `undefined` while unallocated. */
 	targetPort: number | undefined;
 	/** Bumped on every (re)allocation; invalidates keys and sessions. */
@@ -135,6 +144,7 @@ export interface CheBridge {
 interface DevfileEndpointLike {
 	name?: unknown;
 	targetPort?: unknown;
+	secure?: unknown;
 	attributes?: Record<string, unknown> | undefined;
 }
 
@@ -149,6 +159,19 @@ function isBridgeEndpointName(name: string): boolean {
 	return name === BRIDGE_ENDPOINT_NAME || name.startsWith(`${BRIDGE_ENDPOINT_NAME}-`);
 }
 
+function parseOAuthProxyPort(value: unknown): number {
+	if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535) {
+		return value;
+	}
+	if (typeof value === 'string' && /^\d+$/.test(value)) {
+		const parsed = parseInt(value, 10);
+		if (parsed >= 1 && parsed <= 65535) {
+			return parsed;
+		}
+	}
+	return DEFAULT_OAUTH_PROXY_PORT;
+}
+
 /**
  * Collects the bridge endpoints of a flattened devfile (already parsed).
  * Endpoints with a missing or invalid `targetPort` or
@@ -157,14 +180,22 @@ function isBridgeEndpointName(name: string): boolean {
 export function parseDevfileBridges(devfile: unknown): { bridges: CheBridge[]; warnings: string[] } {
 	const warnings: string[] = [];
 	const result: CheBridge[] = [];
+	let workbenchOrigin: string | undefined;
 	const components = (devfile as { components?: DevfileComponentLike[] } | undefined)?.components ?? [];
 	for (const component of components) {
 		for (const endpoint of component.container?.endpoints ?? []) {
+			const url = endpoint.attributes?.['controller.devfile.io/endpoint-url'];
+			if (typeof endpoint.name === 'string' && endpoint.name === 'che-code' && typeof url === 'string') {
+				try {
+					workbenchOrigin ??= new URL(url).origin;
+				} catch {
+					// the bridge status endpoint will not send CORS headers in this workspace
+				}
+			}
 			if (typeof endpoint.name !== 'string' || !isBridgeEndpointName(endpoint.name)) {
 				continue;
 			}
 			const targetPort = endpoint.targetPort;
-			const url = endpoint.attributes?.['controller.devfile.io/endpoint-url'];
 			if (typeof targetPort !== 'number' || targetPort < 1 || targetPort > 65535 || typeof url !== 'string' || url.length === 0) {
 				warnings.push(`ignoring bridge endpoint ${String(endpoint.name)}: targetPort or controller.devfile.io/endpoint-url attribute is missing or invalid`);
 				continue;
@@ -179,6 +210,9 @@ export function parseDevfileBridges(devfile: unknown): { bridges: CheBridge[]; w
 			result.push({
 				endpoint: { name: endpoint.name, targetPort, url },
 				origin,
+				secure: endpoint.secure === true,
+				oauthProxyPort: parseOAuthProxyPort(endpoint.attributes?.oauthProxyPort),
+				workbenchOrigin: undefined,
 				targetPort: undefined,
 				generation: 0,
 				allocatedAt: 0,
@@ -189,6 +223,9 @@ export function parseDevfileBridges(devfile: unknown): { bridges: CheBridge[]; w
 				sessions: new Map(),
 			});
 		}
+	}
+	for (const bridge of result) {
+		bridge.workbenchOrigin = workbenchOrigin;
 	}
 	return { bridges: result, warnings };
 }
@@ -242,6 +279,11 @@ export function resetBridgesForTest(): void {
 			bridge.targetPort = undefined;
 		}
 	}
+}
+
+/** Test hook: the currently discovered bridges. */
+export function getBridgesForTest(): readonly CheBridge[] {
+	return bridges ?? [];
 }
 
 function sweepExpiredKeys(bridge: CheBridge, now: number): void {
@@ -303,6 +345,9 @@ function ensureBridgeServer(bridge: CheBridge): Promise<void> {
 	if (bridge.server) {
 		return Promise.resolve();
 	}
+	// behind a live oauth-proxy sidecar the bridge is reachable only through it:
+	// loopback binding removes the direct path to the container port entirely
+	const host = bridge.secure ? '127.0.0.1' : '0.0.0.0';
 	return new Promise((resolve, reject) => {
 		const server = http.createServer((req, res) => handleBridgeProxyRequest(bridge, req, res));
 		server.on('upgrade', (req, socket, head) => handleBridgeProxyUpgrade(bridge, req, socket, head));
@@ -320,10 +365,10 @@ function ensureBridgeServer(bridge: CheBridge): Promise<void> {
 			}
 			logWarn(`bridge ${bridge.endpoint.name} server error: ${error}`);
 		});
-		server.listen(bridge.endpoint.targetPort, '0.0.0.0', () => {
+		server.listen(bridge.endpoint.targetPort, host, () => {
 			settled = true;
 			bridge.server = server;
-			logInfo(`bridge ${bridge.endpoint.name} listening on 0.0.0.0:${bridge.endpoint.targetPort}`);
+			logInfo(`bridge ${bridge.endpoint.name} listening on ${host}:${bridge.endpoint.targetPort}`);
 			resolve();
 		});
 	});
@@ -336,6 +381,29 @@ function checkPortListening(port: number): Promise<boolean> {
 		probe.on('connect', () => {
 			probe.destroy();
 			resolve(true);
+		});
+		probe.on('timeout', () => {
+			probe.destroy();
+			resolve(false);
+		});
+		probe.on('error', () => {
+			resolve(false);
+		});
+	});
+}
+
+/**
+ * Checks whether the oauth-proxy sidecar of a `secure: true` endpoint is
+ * running. `secure` alone does not mean it: on Kubernetes and on OpenShift
+ * without the OAuth server che-operator silently ignores the attribute and
+ * the endpoint stays public, so the bridge must not rely on it.
+ * The result is deliberately not cached: the sidecar can start later.
+ */
+function checkOAuthProxy(port: number): Promise<boolean> {
+	return new Promise(resolve => {
+		const probe = http.get({ host: '127.0.0.1', port, path: '/oauth/healthz', timeout: 500 }, response => {
+			response.resume();
+			resolve((response.statusCode ?? 0) >= 200 && (response.statusCode ?? 0) < 400);
 		});
 		probe.on('timeout', () => {
 			probe.destroy();
@@ -391,7 +459,22 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	}
 
 	const allBridges = await getBridges();
-	if (allBridges.length === 0) {
+	// a `secure: true` endpoint is only protected when the oauth-proxy sidecar
+	// actually runs; without it the endpoint is public and the bridge refuses to
+	// rely on its own cookie layer alone (decision D3 of the design review).
+	// Probe on every request: a negative result is not cached, the sidecar can start later.
+	const candidates: CheBridge[] = [];
+	for (const bridge of allBridges) {
+		if (bridge.unusable) {
+			continue;
+		}
+		if (bridge.secure && !(await checkOAuthProxy(bridge.oauthProxyPort))) {
+			logWarn(`${bridge.endpoint.name}: secure endpoint has no oauth-proxy sidecar on 127.0.0.1:${bridge.oauthProxyPort}; refusing to bridge`);
+			continue;
+		}
+		candidates.push(bridge);
+	}
+	if (candidates.length === 0) {
 		return respond(404, 'the localhost bridge is not available in this workspace');
 	}
 
@@ -400,7 +483,7 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	}
 
 	const now = Date.now();
-	const bridge = allocateBridge(allBridges, port, now);
+	const bridge = allocateBridge(candidates, port, now);
 	if (!bridge) {
 		return respond(503, 'no bridge endpoint is available');
 	}
@@ -414,8 +497,7 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	}
 
 	const key = createBridgeKey(bridge, port, now);
-	// `mode` tells the resolver which authentication fronts the bridge;
-	// oauth-proxy support behind `secure: true` endpoints is not implemented yet
+	// `mode` tells the resolver which authentication fronts the bridge
 	res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: 'direct' }));
+	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: bridge.secure ? 'oauth-proxy' : 'direct' }));
 }

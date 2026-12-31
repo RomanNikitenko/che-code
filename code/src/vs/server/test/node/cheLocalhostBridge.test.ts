@@ -18,11 +18,19 @@ import * as os from 'os';
 import * as path from '../../../base/common/path.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
 import { NullLogService } from '../../../platform/log/common/log.js';
-import { allocateBridge, CHE_TUNNEL_PATH, createBridgeKey, handleCheTunnelRequest, parseDevfileBridges, resetBridgesForTest, type CheBridge } from '../../node/che/localhostBridge.js';
+import { allocateBridge, CHE_TUNNEL_PATH, createBridgeKey, getBridgesForTest, handleCheTunnelRequest, parseDevfileBridges, resetBridgesForTest, type CheBridge } from '../../node/che/localhostBridge.js';
 import { takeBridgeKey } from '../../node/che/localhostBridgeProxy.js';
 
 function bridgeEndpoint(name: string, targetPort: number, url: string): unknown {
 	return { name, targetPort, exposure: 'public', attributes: { 'controller.devfile.io/endpoint-url': url } };
+}
+
+function secureBridgeEndpoint(oauthProxyPort: number): unknown {
+	return { name: 'duo-bridge', targetPort: 13140, exposure: 'public', secure: true, attributes: { 'controller.devfile.io/endpoint-url': 'https://ws-bridge.domain/', oauthProxyPort } };
+}
+
+function workbenchEndpoint(url: string): unknown {
+	return { name: 'che-code', targetPort: 3100, exposure: 'public', attributes: { 'controller.devfile.io/endpoint-url': url } };
 }
 
 function devfileWith(...endpoints: unknown[]): unknown {
@@ -93,6 +101,21 @@ suite('che/localhostBridge devfile parsing', () => {
 		assert.deepStrictEqual(parseDevfileBridges(undefined), { bridges: [], warnings: [] });
 		assert.deepStrictEqual(parseDevfileBridges({}), { bridges: [], warnings: [] });
 		assert.deepStrictEqual(parseDevfileBridges({ components: [{ name: 'tools' }] }), { bridges: [], warnings: [] });
+	});
+
+	test('captures secure endpoints, their oauth-proxy port and the workbench origin', () => {
+		const { bridges, warnings } = parseDevfileBridges(devfileWith(
+			bridgeEndpoint('duo-bridge', 13140, 'https://ws-bridge.domain/'),
+			secureBridgeEndpoint(1234),
+			// the che-code endpoint comes last: the workbench origin must be
+			// captured regardless of the endpoint order in the devfile
+			workbenchEndpoint('https://workbench.domain/3100'),
+		));
+		assert.deepStrictEqual(warnings, []);
+		assert.deepStrictEqual(bridges.map(bridge => [bridge.secure, bridge.oauthProxyPort, bridge.workbenchOrigin]), [
+			[false, 4180, 'https://workbench.domain'],
+			[true, 1234, 'https://workbench.domain'],
+		]);
 	});
 });
 
@@ -304,6 +327,50 @@ suite('che/localhostBridge che-tunnel endpoint', () => {
 		} finally {
 			await closeServer(target1);
 			await closeServer(target2);
+		}
+	});
+
+	test('refuses a secure endpoint without the oauth-proxy sidecar', async () => {
+		const target = http.createServer((_req, res) => res.end('ok'));
+		const targetPort = await listen(target);
+		const deadSidecarPort = await freeEphemeralPort();
+		try {
+			writeDevfile(devfileWith(secureBridgeEndpoint(deadSidecarPort)));
+			const { status } = await cheTunnel(`?port=${targetPort}`, { 'x-che-tunnel': '1' });
+			assert.strictEqual(status, 404);
+			// nothing was allocated or bound
+			const [bridge] = getBridgesForTest();
+			assert.strictEqual(bridge.targetPort, undefined);
+			assert.strictEqual(bridge.server, undefined);
+		} finally {
+			await closeServer(target);
+		}
+	});
+
+	test('bridges secure endpoints through the oauth-proxy sidecar on loopback only', async () => {
+		const sidecar = http.createServer((_req, res) => res.end('ok')); // stand-in for the sidecar health endpoint
+		const sidecarPort = await listen(sidecar);
+		const target = http.createServer((_req, res) => res.end('ok'));
+		const targetPort = await listen(target);
+		try {
+			writeDevfile(devfileWith(
+				secureBridgeEndpoint(sidecarPort),
+				workbenchEndpoint('https://workbench.domain/'),
+			));
+			const { status, body } = await cheTunnel(`?port=${targetPort}`, { 'x-che-tunnel': '1' });
+			assert.strictEqual(status, 200);
+			const result = JSON.parse(body) as { mode?: string };
+			assert.strictEqual(result.mode, 'oauth-proxy');
+			// the bridge listens on loopback only: reachable through the sidecar, not by pod IP
+			const [bridge] = getBridgesForTest();
+			assert.strictEqual((bridge.server?.address() as net.AddressInfo).address, '127.0.0.1');
+			// the one-time key still redeems for a session
+			const key = (JSON.parse(body) as { key: string }).key;
+			const through = await fetch(`http://127.0.0.1:13140/webview/root?che_k=${key}`, { redirect: 'manual' });
+			assert.strictEqual(through.status, 302);
+		} finally {
+			await closeServer(sidecar);
+			await closeServer(target);
 		}
 	});
 });

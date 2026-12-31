@@ -36,6 +36,9 @@ function makeBridge(targetPort: number): CheBridge {
 	return {
 		endpoint: { name: 'duo-bridge', targetPort: 13140, url: `${BRIDGE_ORIGIN}/` },
 		origin: BRIDGE_ORIGIN,
+		secure: false,
+		oauthProxyPort: 4180,
+		workbenchOrigin: 'https://workbench.domain',
 		targetPort,
 		generation: 1,
 		allocatedAt: 1000,
@@ -93,13 +96,17 @@ async function startSession(ctx: BridgeContext, targetPort: number): Promise<str
 	return (response.headers.get('set-cookie') ?? '').split(';')[0];
 }
 
-/** Issues a request whose path is sent byte for byte (fetch would normalize dot segments). */
-function rawRequest(port: number, requestPath: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
+/**
+ * Issues a request whose path is sent byte for byte and whose headers are
+ * passed as is: the fetch API would normalize dot segments and drops the
+ * `Origin` header (a forbidden header name).
+ */
+function rawRequest(port: number, requestPath: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
 	return new Promise((resolve, reject) => {
 		const req = http.request({ host: '127.0.0.1', port, path: requestPath, headers }, res => {
 			let body = '';
 			res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-			res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+			res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
 		});
 		req.on('error', reject);
 		req.end();
@@ -194,6 +201,42 @@ suite('che/localhostBridgeProxy request handling', () => {
 		const forwarded = await rawRequest(ctx.port, '/webview/../webview/root/file', { cookie });
 		assert.strictEqual(forwarded.status, 200);
 		assert.strictEqual((JSON.parse(forwarded.body) as EchoedRequest).url, '/webview/root/file');
+	});
+
+	test('serves the authorization status with CORS headers for the workbench origin, without a session', async () => {
+		const targetPort = await startEchoTarget(disposables);
+		const ctx = await startBridge(disposables, targetPort);
+		const response = await rawRequest(ctx.port, '/.che-bridge/status', { Origin: 'https://workbench.domain' });
+		assert.strictEqual(response.status, 204);
+		assert.strictEqual(response.headers['access-control-allow-origin'], 'https://workbench.domain');
+		assert.strictEqual(response.headers['access-control-allow-credentials'], 'true');
+		assert.strictEqual(response.headers['vary'], 'Origin');
+	});
+
+	test('serves the authorization status without CORS headers for other or missing origins', async () => {
+		const targetPort = await startEchoTarget(disposables);
+		const ctx = await startBridge(disposables, targetPort);
+		const foreign = await rawRequest(ctx.port, '/.che-bridge/status', { Origin: 'https://evil.example' });
+		assert.strictEqual(foreign.status, 204);
+		assert.strictEqual(foreign.headers['access-control-allow-origin'], undefined);
+		const noOrigin = await rawRequest(ctx.port, '/.che-bridge/status');
+		assert.strictEqual(noOrigin.status, 204);
+		assert.strictEqual(noOrigin.headers['access-control-allow-origin'], undefined);
+	});
+
+	test('serves the signed-in landing page', async () => {
+		const targetPort = await startEchoTarget(disposables);
+		const ctx = await startBridge(disposables, targetPort);
+		const response = await rawRequest(ctx.port, '/.che-bridge/authorized');
+		assert.strictEqual(response.status, 200);
+		assert.match(response.headers['content-type'] ?? '', /^text\/html/);
+		assert.match(response.body, /close this tab/);
+	});
+
+	test('answers unknown bridge service paths with 404', async () => {
+		const targetPort = await startEchoTarget(disposables);
+		const ctx = await startBridge(disposables, targetPort);
+		assert.strictEqual((await rawRequest(ctx.port, '/.che-bridge/other')).status, 404);
 	});
 
 	test('forwards allowed requests with a desktop-shaped header set', async () => {

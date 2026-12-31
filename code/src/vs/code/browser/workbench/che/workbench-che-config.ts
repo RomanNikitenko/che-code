@@ -14,6 +14,7 @@ import { mainWindow } from '../../../../base/browser/window.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ColorScheme } from '../../../../platform/theme/common/theme.js';
 import { IExternalUriResolver, IInitialColorTheme, IWindowIndicator, IWorkbenchConstructionOptions } from '../../../../workbench/browser/web.api.js';
+import { env as embedderEnv, window as embedderWindow } from '../../../../workbench/browser/web.factory.js';
 import { buildTunneledUri, getBridgeTargetPort } from '../../../common/che/localhostBridgeUri.js';
 
 /**
@@ -61,6 +62,25 @@ const defaultWorkbenchConfiguration = {
 /** Set once the control endpoint answered 404: the workspace has no bridge endpoint. */
 let bridgeUnavailable = false;
 
+/** Polling the bridge authorization status while the user signs in. */
+const AUTHORIZED_POLL_INTERVAL_MS = 2000;
+const AUTHORIZED_POLL_TIMEOUT_MS = 5 * 60 * 1000;
+
+interface CheTunnelReply {
+	readonly url: string;
+	readonly key: string;
+	readonly mode: 'direct' | 'oauth-proxy';
+}
+
+interface BridgeAuthorization {
+	readonly authorized: boolean;
+	/** true when a sign-in flow ran; the one-time key may have expired by its end */
+	readonly ranSignInFlow: boolean;
+}
+
+/** One shared sign-in flow: concurrent webview resolutions await the same notification. */
+let pendingAuthorization: Promise<BridgeAuthorization> | undefined;
+
 /**
  * This code runs in the workbench bootstrap, before logging services exist,
  * so the browser console is the only output surface. Keep query strings out
@@ -72,6 +92,10 @@ function bridgeLog(message: string): void {
 
 function bridgeWarn(message: string): void {
 	console.warn(`[LocalhostBridge] ${message}`);
+}
+
+function delay(ms: number): Promise<void> {
+	return new Promise(resolve => mainWindow.setTimeout(resolve, ms));
 }
 
 /**
@@ -93,42 +117,113 @@ function createResolveExternalUri(serverBasePath: string | undefined): IExternal
 		}
 
 		const base = (serverBasePath ?? '').replace(/\/+$/, '');
-		let response: Response;
-		try {
-			response = await fetch(new URL(`${base}/che-tunnel?port=${targetPort}`, mainWindow.location.href).toString(), {
-				headers: { 'X-Che-Tunnel': '1' },
-				credentials: 'same-origin',
-				cache: 'no-store',
-			});
-		} catch (error) {
-			bridgeWarn(`failed to reach the bridge control endpoint: ${error}`);
+		const result = await requestCheTunnel(base, targetPort);
+		if (!result) {
 			return uri;
 		}
-		if (response.status === 404) {
-			// no bridge endpoint in this workspace; remember for the session
-			bridgeUnavailable = true;
-			return uri;
+		let reply = result;
+		if (result.mode === 'oauth-proxy') {
+			const authorization = await ensureBridgeAuthorization(new URL(result.url).origin);
+			if (!authorization.authorized) {
+				bridgeWarn('the bridge is not authorized; leaving the URI unchanged');
+				return uri;
+			}
+			if (authorization.ranSignInFlow) {
+				// the sign-in can take minutes: the key of the first reply has expired
+				const fresh = await requestCheTunnel(base, targetPort);
+				if (!fresh) {
+					return uri;
+				}
+				reply = fresh;
+			}
 		}
-		if (!response.ok) {
-			bridgeWarn(`the bridge control endpoint replied ${response.status}`);
-			return uri;
-		}
-		let result: { url?: string; key?: string } | undefined;
-		try {
-			result = await response.json() as { url?: string; key?: string } | undefined;
-		} catch {
-			bridgeWarn('the bridge control endpoint replied with a malformed body');
-			return uri;
-		}
-		if (!result?.url || !result?.key) {
-			bridgeWarn('the bridge control endpoint reply is missing url or key');
-			return uri;
-		}
-
-		const tunneledUri = buildTunneledUri(uri, result.url, result.key);
+		const tunneledUri = buildTunneledUri(uri, reply.url, reply.key);
 		bridgeLog(`port ${targetPort} -> ${tunneledUri.scheme}://${tunneledUri.authority}${tunneledUri.path}`);
 		return tunneledUri;
 	};
+}
+
+/**
+ * Asks the server to point a bridge at the port. Answers `undefined` when
+ * the workspace has no bridge endpoint (a 404 is remembered for the session)
+ * or when the control endpoint fails.
+ */
+async function requestCheTunnel(base: string, port: number): Promise<CheTunnelReply | undefined> {
+	let response: Response;
+	try {
+		response = await fetch(new URL(`${base}/che-tunnel?port=${port}`, mainWindow.location.href).toString(), {
+			headers: { 'X-Che-Tunnel': '1' },
+			credentials: 'same-origin',
+			cache: 'no-store',
+		});
+	} catch (error) {
+		bridgeWarn(`failed to reach the bridge control endpoint: ${error}`);
+		return undefined;
+	}
+	if (response.status === 404) {
+		// no bridge endpoint in this workspace; remember for the session
+		bridgeUnavailable = true;
+		return undefined;
+	}
+	if (!response.ok) {
+		bridgeWarn(`the bridge control endpoint replied ${response.status}`);
+		return undefined;
+	}
+	let result: { url?: string; key?: string; mode?: string } | undefined;
+	try {
+		result = await response.json() as { url?: string; key?: string; mode?: string } | undefined;
+	} catch {
+		bridgeWarn('the bridge control endpoint replied with a malformed body');
+		return undefined;
+	}
+	if (!result?.url || !result?.key) {
+		bridgeWarn('the bridge control endpoint reply is missing url or key');
+		return undefined;
+	}
+	return { url: result.url, key: result.key, mode: result.mode === 'oauth-proxy' ? 'oauth-proxy' : 'direct' };
+}
+
+/**
+ * Checks whether the oauth-proxy in front of the bridge already has a
+ * signed-in platform session: without one it answers with a redirect that
+ * a CORS fetch cannot follow, so the request throws.
+ */
+async function probeBridgeAuthorization(origin: string): Promise<boolean> {
+	try {
+		const response = await fetch(`${origin}/.che-bridge/status`, { credentials: 'include', mode: 'cors', cache: 'no-store' });
+		return response.ok;
+	} catch {
+		return false;
+	}
+}
+
+function ensureBridgeAuthorization(origin: string): Promise<BridgeAuthorization> {
+	if (!pendingAuthorization) {
+		pendingAuthorization = runBridgeAuthorization(origin).finally(() => {
+			pendingAuthorization = undefined;
+		});
+	}
+	return pendingAuthorization;
+}
+
+async function runBridgeAuthorization(origin: string): Promise<BridgeAuthorization> {
+	if (await probeBridgeAuthorization(origin)) {
+		return { authorized: true, ranSignInFlow: false };
+	}
+	// the sign-in happens in a top-level tab: the OAuth server forbids framing
+	const choice = await embedderWindow.showInformationMessage('Signing in to the workspace platform is required to open this webview.', 'Sign in');
+	if (choice !== 'Sign in') {
+		return { authorized: false, ranSignInFlow: true };
+	}
+	await embedderEnv.openUri(URI.parse(`${origin}/.che-bridge/authorized`));
+	const deadline = Date.now() + AUTHORIZED_POLL_TIMEOUT_MS;
+	while (Date.now() < deadline) {
+		if (await probeBridgeAuthorization(origin)) {
+			return { authorized: true, ranSignInFlow: true };
+		}
+		await delay(AUTHORIZED_POLL_INTERVAL_MS);
+	}
+	return { authorized: false, ranSignInFlow: true };
 }
 
 /**
