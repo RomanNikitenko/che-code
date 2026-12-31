@@ -15,11 +15,11 @@ import * as http from 'http';
 import * as net from 'net';
 import * as os from 'os';
 
-import * as path from '../../../base/common/path.js';
-import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
-import { NullLogService } from '../../../platform/log/common/log.js';
-import { allocateBridge, CHE_TUNNEL_PATH, createBridgeKey, getBridgesForTest, handleCheTunnelRequest, parseDevfileBridges, resetBridgesForTest, type CheBridge } from '../../node/che/localhostBridge.js';
-import { takeBridgeKey } from '../../node/che/localhostBridgeProxy.js';
+import * as path from '../../../../base/common/path.js';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+import { NullLogService } from '../../../../platform/log/common/log.js';
+import { allocateBridge, CHE_TUNNEL_PATH, createBridgeKey, getBridgesForTest, handleCheTunnelRequest, parseDevfileBridges, resetBridgesForTest, type CheBridge } from '../../../node/che/localhostBridge.js';
+import { takeBridgeKey } from '../../../node/che/localhostBridgeProxy.js';
 
 function bridgeEndpoint(name: string, targetPort: number, url: string): unknown {
 	return { name, targetPort, exposure: 'public', attributes: { 'controller.devfile.io/endpoint-url': url } };

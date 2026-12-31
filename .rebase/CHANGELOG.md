@@ -13,9 +13,9 @@ https://github.com/che-incubator/che-code/pull/XXX
 - code/src/vs/code/browser/workbench/che/workbench-che-config.ts
 - code/src/vs/code/browser/workbench/workbench.ts
 - code/src/vs/server/test/node/cheWebClientServer.test.ts
-- code/src/vs/server/test/node/cheLocalhostBridge.test.ts
-- code/src/vs/server/test/node/cheLocalhostBridgeProxy.test.ts
-- code/src/vs/code/test/node/localhostBridgeUri.test.ts
+- code/src/vs/server/test/node/che/cheLocalhostBridge.test.ts
+- code/src/vs/server/test/node/che/cheLocalhostBridgeProxy.test.ts
+- code/src/vs/code/test/node/che/localhostBridgeUri.test.ts
 - code/extensions/che-port/src/ports-plugin.ts
 - code/extensions/che-port/__mocks__/vscode.ts
 - code/extensions/che-port/tests/ports-plugin/ports-plugin.spec.ts

@@ -13,10 +13,10 @@ import assert from 'assert';
 import * as http from 'http';
 import * as net from 'net';
 
-import { DisposableStore, toDisposable } from '../../../base/common/lifecycle.js';
-import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
-import { createBridgeKey, type CheBridge } from '../../node/che/localhostBridge.js';
-import { handleBridgeProxyRequest, handleBridgeProxyUpgrade } from '../../node/che/localhostBridgeProxy.js';
+import { DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+import { createBridgeKey, type CheBridge } from '../../../node/che/localhostBridge.js';
+import { handleBridgeProxyRequest, handleBridgeProxyUpgrade } from '../../../node/che/localhostBridgeProxy.js';
 
 const BRIDGE_ORIGIN = 'https://ws-bridge.domain';
 

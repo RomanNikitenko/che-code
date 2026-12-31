@@ -11,9 +11,9 @@
 
 import assert from 'assert';
 
-import { URI } from '../../../base/common/uri.js';
-import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
-import { buildTunneledUri, getBridgeTargetPort } from '../../common/che/localhostBridgeUri.js';
+import { URI } from '../../../../base/common/uri.js';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+import { buildTunneledUri, getBridgeTargetPort } from '../../../common/che/localhostBridgeUri.js';
 
 suite('che/localhostBridgeUri URI policy', () => {
 
