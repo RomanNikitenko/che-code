@@ -368,6 +368,19 @@ suite('che/localhostBridge che-tunnel endpoint', () => {
 			const key = (JSON.parse(body) as { key: string }).key;
 			const through = await fetch(`http://127.0.0.1:13140/webview/root?che_k=${key}`, { redirect: 'manual' });
 			assert.strictEqual(through.status, 302);
+			// the resolver waits for the sign-in through the control endpoint:
+			// before the landing page is served it reports false ...
+			const since = (JSON.parse(body) as { now: number }).now;
+			const pending = JSON.parse((await cheTunnel(`?port=${targetPort}&authorizedSince=${since}`, { 'x-che-tunnel': '1' })).body) as { authorized?: boolean };
+			assert.strictEqual(pending.authorized, false);
+			// ... and after the landing page - reachable only behind the sidecar - true
+			const landing = await fetch('http://127.0.0.1:13140/.che-bridge/authorized');
+			assert.strictEqual(landing.status, 200);
+			const completed = JSON.parse((await cheTunnel(`?port=${targetPort}&authorizedSince=${since}`, { 'x-che-tunnel': '1' })).body) as { authorized?: boolean };
+			assert.strictEqual(completed.authorized, true);
+			// an authorization from before the probe epoch does not count
+			const stale = JSON.parse((await cheTunnel(`?port=${targetPort}&authorizedSince=${Date.now() + 60_000}`, { 'x-che-tunnel': '1' })).body) as { authorized?: boolean };
+			assert.strictEqual(stale.authorized, false);
 		} finally {
 			await closeServer(sidecar);
 			await closeServer(target);

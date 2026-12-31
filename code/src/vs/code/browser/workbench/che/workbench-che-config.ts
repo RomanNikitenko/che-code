@@ -70,6 +70,8 @@ interface CheTunnelReply {
 	readonly url: string;
 	readonly key: string;
 	readonly mode: 'direct' | 'oauth-proxy';
+	/** Server clock at reply time; the epoch for the authorizedSince probe. */
+	readonly now: number;
 }
 
 interface BridgeAuthorization {
@@ -123,7 +125,7 @@ function createResolveExternalUri(serverBasePath: string | undefined): IExternal
 		}
 		let reply = result;
 		if (result.mode === 'oauth-proxy') {
-			const authorization = await ensureBridgeAuthorization(new URL(result.url).origin);
+			const authorization = await ensureBridgeAuthorization(base, targetPort, result.now, new URL(result.url).origin);
 			if (!authorization.authorized) {
 				bridgeWarn('the bridge is not authorized; leaving the URI unchanged');
 				return uri;
@@ -169,24 +171,26 @@ async function requestCheTunnel(base: string, port: number): Promise<CheTunnelRe
 		bridgeWarn(`the bridge control endpoint replied ${response.status}`);
 		return undefined;
 	}
-	let result: { url?: string; key?: string; mode?: string } | undefined;
+	let result: { url?: string; key?: string; mode?: string; now?: number } | undefined;
 	try {
-		result = await response.json() as { url?: string; key?: string; mode?: string } | undefined;
+		result = await response.json() as { url?: string; key?: string; mode?: string; now?: number } | undefined;
 	} catch {
 		bridgeWarn('the bridge control endpoint replied with a malformed body');
 		return undefined;
 	}
-	if (!result?.url || !result?.key) {
-		bridgeWarn('the bridge control endpoint reply is missing url or key');
+	if (!result?.url || !result?.key || typeof result.now !== 'number') {
+		bridgeWarn('the bridge control endpoint reply is missing url, key or now');
 		return undefined;
 	}
-	return { url: result.url, key: result.key, mode: result.mode === 'oauth-proxy' ? 'oauth-proxy' : 'direct' };
+	return { url: result.url, key: result.key, mode: result.mode === 'oauth-proxy' ? 'oauth-proxy' : 'direct', now: result.now };
 }
 
 /**
  * Checks whether the oauth-proxy in front of the bridge already has a
  * signed-in platform session: without one it answers with a redirect that
- * a CORS fetch cannot follow, so the request throws.
+ * a CORS fetch cannot follow, so the request throws. Used once before the
+ * sign-in flow starts; while the flow is in flight the bridge must not be
+ * polled (see runBridgeAuthorization).
  */
 async function probeBridgeAuthorization(origin: string): Promise<boolean> {
 	try {
@@ -197,16 +201,38 @@ async function probeBridgeAuthorization(origin: string): Promise<boolean> {
 	}
 }
 
-function ensureBridgeAuthorization(origin: string): Promise<BridgeAuthorization> {
+/**
+ * Asks the workbench server - not the bridge - whether the sign-in completed.
+ * The bridge records when it served its signed-in landing page, which only
+ * an oauth-proxy-authenticated request can reach.
+ */
+async function requestBridgeAuthorizationStatus(base: string, port: number, since: number): Promise<boolean> {
+	try {
+		const response = await fetch(new URL(`${base}/che-tunnel?port=${port}&authorizedSince=${since}`, mainWindow.location.href).toString(), {
+			headers: { 'X-Che-Tunnel': '1' },
+			credentials: 'same-origin',
+			cache: 'no-store',
+		});
+		if (!response.ok) {
+			return false;
+		}
+		const result = await response.json() as { authorized?: boolean } | undefined;
+		return result?.authorized === true;
+	} catch {
+		return false;
+	}
+}
+
+function ensureBridgeAuthorization(base: string, port: number, since: number, origin: string): Promise<BridgeAuthorization> {
 	if (!pendingAuthorization) {
-		pendingAuthorization = runBridgeAuthorization(origin).finally(() => {
+		pendingAuthorization = runBridgeAuthorization(base, port, since, origin).finally(() => {
 			pendingAuthorization = undefined;
 		});
 	}
 	return pendingAuthorization;
 }
 
-async function runBridgeAuthorization(origin: string): Promise<BridgeAuthorization> {
+async function runBridgeAuthorization(base: string, port: number, since: number, origin: string): Promise<BridgeAuthorization> {
 	if (await probeBridgeAuthorization(origin)) {
 		return { authorized: true, ranSignInFlow: false };
 	}
@@ -216,9 +242,13 @@ async function runBridgeAuthorization(origin: string): Promise<BridgeAuthorizati
 		return { authorized: false, ranSignInFlow: true };
 	}
 	await embedderEnv.openUri(URI.parse(`${origin}/.che-bridge/authorized`));
+	// Never poll the bridge while the sign-in is in flight: an unauthenticated
+	// request makes the oauth-proxy restart its authorize flow, and the fresh
+	// CSRF cookie it sets breaks the sign-in in the other tab ("csrf failed").
+	// The workbench server reports completion instead.
 	const deadline = Date.now() + AUTHORIZED_POLL_TIMEOUT_MS;
 	while (Date.now() < deadline) {
-		if (await probeBridgeAuthorization(origin)) {
+		if (await requestBridgeAuthorizationStatus(base, port, since)) {
 			return { authorized: true, ranSignInFlow: true };
 		}
 		await delay(AUTHORIZED_POLL_INTERVAL_MS);

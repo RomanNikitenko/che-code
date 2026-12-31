@@ -129,6 +129,8 @@ export interface CheBridge {
 	workbenchOrigin: string | undefined;
 	/** Local port the bridge currently forwards to, or `undefined` while unallocated. */
 	targetPort: number | undefined;
+	/** When the signed-in landing page was last served: reaching it proves an oauth-proxy session. */
+	authorizedAt: number | undefined;
 	/** Bumped on every (re)allocation; invalidates keys and sessions. */
 	generation: number;
 	/** Allocation timestamp; the oldest allocation is stolen first. */
@@ -214,6 +216,7 @@ export function parseDevfileBridges(devfile: unknown): { bridges: CheBridge[]; w
 				oauthProxyPort: parseOAuthProxyPort(endpoint.attributes?.oauthProxyPort),
 				workbenchOrigin: undefined,
 				targetPort: undefined,
+				authorizedAt: undefined,
 				generation: 0,
 				allocatedAt: 0,
 				server: undefined,
@@ -459,6 +462,22 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	}
 
 	const allBridges = await getBridges();
+	// authorization probe for the oauth-proxy sign-in flow: the resolver asks
+	// whether the signed-in landing page was served since a given time. It must
+	// not poll the bridge itself: an unauthenticated request to the bridge makes
+	// the oauth-proxy restart its authorize flow, which rotates the CSRF cookie
+	// under the sign-in that is in flight in the other tab.
+	const authorizedSinceParam = parsedUrl.searchParams.get('authorizedSince');
+	if (authorizedSinceParam !== null) {
+		const since = /^\d+$/.test(authorizedSinceParam) ? parseInt(authorizedSinceParam, 10) : NaN;
+		if (!Number.isFinite(since)) {
+			return respond(400, 'authorizedSince must be a timestamp in milliseconds');
+		}
+		const bridge = allBridges.find(candidate => candidate.targetPort === port);
+		const authorized = bridge?.authorizedAt !== undefined && bridge.authorizedAt >= since;
+		res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+		return void res.end(JSON.stringify({ authorized }));
+	}
 	// a `secure: true` endpoint is only protected when the oauth-proxy sidecar
 	// actually runs; without it the endpoint is public and the bridge refuses to
 	// rely on its own cookie layer alone (decision D3 of the design review).
@@ -497,7 +516,8 @@ export async function handleCheTunnelRequest(req: http.IncomingMessage, res: htt
 	}
 
 	const key = createBridgeKey(bridge, port, now);
-	// `mode` tells the resolver which authentication fronts the bridge
+	// `mode` tells the resolver which authentication fronts the bridge;
+	// `now` is the server clock, the epoch for the authorizedSince probe above
 	res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: bridge.secure ? 'oauth-proxy' : 'direct' }));
+	res.end(JSON.stringify({ url: bridge.endpoint.url, key, mode: bridge.secure ? 'oauth-proxy' : 'direct', now }));
 }

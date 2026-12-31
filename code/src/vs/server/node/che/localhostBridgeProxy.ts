@@ -255,12 +255,17 @@ function handleBridgeServicePath(bridge: CheBridge, req: http.IncomingMessage, r
 		if (bridge.workbenchOrigin !== undefined && originValue === bridge.workbenchOrigin) {
 			headers['Access-Control-Allow-Origin'] = bridge.workbenchOrigin;
 			headers['Access-Control-Allow-Credentials'] = 'true';
-			headers['Vary'] = 'Origin';
+			headers.Vary = 'Origin';
 		}
 		res.writeHead(204, headers);
 		return void res.end();
 	}
 	if (pathname === '/.che-bridge/authorized') {
+		// reaching this page means the oauth-proxy has an authenticated session:
+		// remember when, so the resolver can wait for the sign-in through the
+		// control endpoint instead of polling the bridge (an unauthenticated
+		// poll restarts the authorize flow and breaks the sign-in in flight)
+		bridge.authorizedAt = Date.now();
 		res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
 		res.end('<!doctype html><html><head><meta charset="utf-8"><title>Signed in</title></head><body style="font-family: system-ui; display: grid; place-items: center; height: 100vh; margin: 0;"><p>Signed in. You can close this tab.</p></body></html>');
 		return;

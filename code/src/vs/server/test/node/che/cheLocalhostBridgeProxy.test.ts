@@ -40,6 +40,7 @@ function makeBridge(targetPort: number): CheBridge {
 		oauthProxyPort: 4180,
 		workbenchOrigin: 'https://workbench.domain',
 		targetPort,
+		authorizedAt: undefined,
 		generation: 1,
 		allocatedAt: 1000,
 		server: undefined,
