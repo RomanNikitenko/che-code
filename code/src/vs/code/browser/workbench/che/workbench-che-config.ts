@@ -68,6 +68,14 @@ let bridgeUnavailable = false;
 const AUTHORIZED_POLL_INTERVAL_MS = 2000;
 const AUTHORIZED_POLL_TIMEOUT_MS = 5 * 60 * 1000;
 
+/**
+ * Bounding the pre-flow session probe: after a workspace restart the browser
+ * may hold a session cookie the new oauth-proxy cannot decrypt, and the probe
+ * fetch then chases the full authorize redirect chain; a stalled hop must not
+ * hold up the sign-in prompt for as long as the browser is willing to wait.
+ */
+const PROBE_TIMEOUT_MS = 10 * 1000;
+
 interface CheTunnelReply {
 	readonly url: string;
 	readonly key: string;
@@ -121,6 +129,7 @@ function createResolveExternalUri(serverBasePath: string | undefined): IExternal
 		}
 
 		const base = (serverBasePath ?? '').replace(/\/+$/, '');
+		bridgeLog(`resolving a webview on port ${targetPort} through the bridge`);
 		const result = await requestCheTunnel(base, targetPort);
 		if (!result) {
 			return uri;
@@ -195,11 +204,15 @@ async function requestCheTunnel(base: string, port: number): Promise<CheTunnelRe
  * polled (see runBridgeAuthorization).
  */
 async function probeBridgeAuthorization(origin: string): Promise<boolean> {
+	const controller = new AbortController();
+	const timeoutHandle = mainWindow.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
 	try {
-		const response = await fetch(`${origin}/.che-bridge/status`, { credentials: 'include', mode: 'cors', cache: 'no-store' });
+		const response = await fetch(`${origin}/.che-bridge/status`, { credentials: 'include', mode: 'cors', cache: 'no-store', signal: controller.signal });
 		return response.ok;
 	} catch {
 		return false;
+	} finally {
+		mainWindow.clearTimeout(timeoutHandle);
 	}
 }
 
@@ -236,6 +249,7 @@ function ensureBridgeAuthorization(base: string, port: number, since: number, or
 
 async function runBridgeAuthorization(base: string, port: number, since: number, origin: string): Promise<BridgeAuthorization> {
 	if (await probeBridgeAuthorization(origin)) {
+		bridgeLog('platform session is active; no sign-in needed');
 		return { authorized: true, ranSignInFlow: false };
 	}
 	// the sign-in happens in a top-level tab: the OAuth server forbids framing
