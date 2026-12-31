@@ -2,6 +2,25 @@
 
 The file to keep a list of changed files which will potentially help to resolve rebase conflicts.
 
+#### @RomanNikitenko
+https://github.com/che-incubator/che-code/pull/XXX
+
+- code/src/vs/server/node/che/localhostBridge.ts
+- code/src/vs/server/node/che/localhostBridgeProxy.ts
+- code/src/vs/server/node/che/webClientServer.ts
+- code/src/vs/server/node/webClientServer.ts
+- code/src/vs/code/common/che/localhostBridgeUri.ts
+- code/src/vs/code/browser/workbench/che/workbench-che-config.ts
+- code/src/vs/code/browser/workbench/workbench.ts
+- code/src/vs/server/test/node/cheWebClientServer.test.ts
+- code/src/vs/server/test/node/che/cheLocalhostBridge.test.ts
+- code/src/vs/server/test/node/che/cheLocalhostBridgeProxy.test.ts
+- code/src/vs/code/test/node/che/localhostBridgeUri.test.ts
+- code/extensions/che-port/src/ports-plugin.ts
+- code/extensions/che-port/__mocks__/vscode.ts
+- code/extensions/che-port/tests/ports-plugin/ports-plugin.spec.ts
+---
+
 #### @sbouchet
 https://github.com/che-incubator/che-code/pull/882
 

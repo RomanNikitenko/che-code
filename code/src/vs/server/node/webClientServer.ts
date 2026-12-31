@@ -5,7 +5,8 @@
 
 import { createReadStream, promises } from 'fs';
 import * as http from 'http';
-import { getCheInitialKeybindings, getCheRedirectLocation, tryServeCompressedFile } from './che/webClientServer.js';
+import { getCheInitialKeybindings, getCheRedirectLocation, normalizeForwardedPrefix, tryServeCompressedFile } from './che/webClientServer.js';
+import { CHE_TUNNEL_PATH, handleCheTunnelRequest } from './che/localhostBridge.js';
 import * as cookie from 'cookie';
 import * as crypto from 'crypto';
 import { isEqualOrParent } from '../../base/common/extpath.js';
@@ -208,6 +209,10 @@ export class WebClientServer {
 				// extension resource support
 				return this._handleWebExtensionResource(req, res, pathname.substring(WEB_EXTENSION_PATH.length));
 			}
+			if (pathname === CHE_TUNNEL_PATH) {
+				// localhost bridge control endpoint (Che): points a bridge at a local port
+				return handleCheTunnelRequest(req, res, parsedUrl, this._logService);
+			}
 
 			return serveError(req, res, 404, 'Not found.');
 		} catch (error) {
@@ -319,7 +324,8 @@ export class WebClientServer {
 
 		// Prefix routes with basePath for clients
 		const forwardedPrefix = getFirstHeader('x-forwarded-prefix');
-		const basePath = forwardedPrefix && isSafeBasePath(forwardedPrefix) ? forwardedPrefix : this._basePath;
+		// reassemble a possibly comma-separated list of prefixes stripped by chained proxies (Che)
+		const basePath = forwardedPrefix && isSafeBasePath(forwardedPrefix) ? normalizeForwardedPrefix(forwardedPrefix) : this._basePath;
 
 		const queryConnectionTokens = parsedUrl.searchParams.getAll(connectionTokenQueryName);
 		if (queryConnectionTokens.length === 1) {
